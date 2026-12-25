@@ -1,16 +1,16 @@
-
 from sqlalchemy import (
+    BigInteger,
+    Boolean,
     Column,
-    Integer,
-    String,
     Date,
     DateTime,
     ForeignKey,
-    UniqueConstraint,
     Index,
-    Boolean,
+    Integer,
+    String,
     Text,
-    func
+    UniqueConstraint,
+    func,
 )
 from sqlalchemy.orm import relationship
 
@@ -35,6 +35,9 @@ class User(Base):
     budgets = relationship(
         "Budget", back_populates="user", cascade="all, delete-orphan"
     )
+    recurring_transactions = relationship(
+        "RecurringTransaction", back_populates="user", cascade="all, delete-orphan"
+    )
 
 
 class Category(Base):
@@ -51,6 +54,18 @@ class Category(Base):
     user = relationship("User", back_populates="categories")
     transactions = relationship("Transaction", back_populates="category")
     budgets = relationship("Budget", back_populates="category")
+    recurring_transactions = relationship(
+        "RecurringTransaction", back_populates="category"
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id",
+            "name",
+            "category_type",
+            name="uq_user_category_name_type",
+        ),
+    )
 
 
 class Transaction(Base):
@@ -58,7 +73,7 @@ class Transaction(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     title = Column(String(150), nullable=False)
-    amount_paise = Column(Integer, nullable=False)
+    amount_paise = Column(BigInteger, nullable=False)
     transaction_type = Column(String(20), nullable=False)
     description = Column(String(500), nullable=True)
     transaction_date = Column(Date, nullable=False)
@@ -78,9 +93,9 @@ class Transaction(Base):
         ForeignKey(
             "recurring_transactions.id",
             name="fk_transactions_recurring_transaction_id_recurring_transactions",
-            ondelete="SET NULL"
+            ondelete="SET NULL",
         ),
-        nullable=True
+        nullable=True,
     )
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
@@ -94,7 +109,7 @@ class Transaction(Base):
         UniqueConstraint(
             "recurring_transaction_id",
             "transaction_date",
-            name="uq_recurring_occurrence_date"
+            name="uq_recurring_occurrence_date",
         ),
     )
 
@@ -103,7 +118,7 @@ class Budget(Base):
     __tablename__ = "budgets"
 
     id = Column(Integer, primary_key=True, index=True)
-    amount_paise = Column(Integer, nullable=False)
+    amount_paise = Column(BigInteger, nullable=False)
     month = Column(Integer, nullable=False)
     year = Column(Integer, nullable=False)
 
@@ -124,7 +139,7 @@ class Budget(Base):
             "category_id",
             "month",
             "year",
-            name="uq_user_category_month_year"
+            name="uq_user_category_month_year",
         ),
     )
 
@@ -134,7 +149,7 @@ class RecurringTransaction(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     title = Column(String(150), nullable=False)
-    amount_paise = Column(Integer, nullable=False)
+    amount_paise = Column(BigInteger, nullable=False)
     transaction_type = Column(String(20), nullable=False)
     description = Column(Text, nullable=True)
 
@@ -145,7 +160,23 @@ class RecurringTransaction(Base):
 
     is_active = Column(Boolean, default=True, nullable=False)
 
-    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
-    category_id = Column(Integer, ForeignKey("categories.id"), nullable=False)
+    user_id = Column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    category_id = Column(
+        Integer, ForeignKey("categories.id", ondelete="RESTRICT"), nullable=False
+    )
 
-    created_at = Column(DateTime, server_default=func.now())
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    user = relationship("User", back_populates="recurring_transactions")
+    category = relationship("Category", back_populates="recurring_transactions")
+
+    __table_args__ = (
+        Index(
+            "ix_recurring_user_active_due",
+            "user_id",
+            "is_active",
+            "next_due_date",
+        ),
+    )
