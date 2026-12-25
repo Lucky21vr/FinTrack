@@ -1,7 +1,12 @@
 # FinTrack
 
-A personal finance management application for tracking income, expenses,
-budgets, and recurring transactions in one place.
+![TypeScript](https://img.shields.io/badge/TypeScript-Frontend-3178C6?logo=typescript&logoColor=white)
+![React](https://img.shields.io/badge/React-Vite-61DAFB?logo=react&logoColor=black)
+![FastAPI](https://img.shields.io/badge/FastAPI-Backend-009688?logo=fastapi&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
+![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
+
+> A personal finance management application for tracking income, expenses, budgets, and recurring transactions in one place.
 
 ## Features
 
