@@ -1,142 +1,151 @@
-
-import { useCallback, useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
-import api from "./api";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Plus,
   Search,
   Pencil,
   Trash2,
-  X,
   ArrowDownLeft,
   ArrowUpRight,
   RefreshCw,
   ArrowLeftRight,
-  ArrowLeft,
+  Download,
+  Upload,
+  ChevronLeft,
+  ChevronRight,
+  SlidersHorizontal,
 } from "lucide-react";
+import api from "./api";
+import Modal from "./components/Modal";
+import ConfirmModal from "./components/ConfirmModal";
+import { useData } from "./context/DataContext";
+import { useToast } from "./context/ToastContext";
+import type { Transaction, TransactionType } from "./types";
+import {
+  formatCurrency,
+  formatDate,
+  getErrorMessage,
+  getLocalTodayISO,
+} from "./utils/format";
 
-interface Category {
-  id: number;
-  name: string;
-  category_type: "income" | "expense";
-}
+const PAGE_SIZE = 15;
 
-interface Transaction {
-  id: number;
-  title: string;
-  amount_paise: number;
-  transaction_type: "income" | "expense";
-  description?: string | null;
-  transaction_date: string;
-  category_id: number;
-}
-
-const emptyForm = {
+const makeEmptyForm = () => ({
   title: "",
   amount: "",
-  transaction_type: "expense" as "income" | "expense",
+  transaction_type: "expense" as TransactionType,
   description: "",
-  transaction_date: new Date().toISOString().slice(0, 10),
+  transaction_date: getLocalTodayISO(),
   category_id: "",
-};
+});
 
-function getErrorMessage(err: any, fallback: string) {
-  const detail = err.response?.data?.detail;
-  return typeof detail === "string" ? detail : fallback;
-}
-
-function Transactions() {
-  const navigate = useNavigate();
+export default function Transactions() {
+  const { categories, dataVersion, invalidateData, getCategoryName } = useData();
+  const toast = useToast();
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [transactions, setTransactions] = useState<Transaction[]>([]);
-  const [categories, setCategories] = useState<Category[]>([]);
-  const [form, setForm] = useState(emptyForm);
-  const [editingId, setEditingId] = useState<number | null>(null);
-  const [showForm, setShowForm] = useState(false);
-  const [filter, setFilter] = useState("all");
+  const [totalCount, setTotalCount] = useState(0);
+  const [page, setPage] = useState(1);
+
+  const [allTimeTotals, setAllTimeTotals] = useState({
+    income: 0,
+    expenses: 0,
+  });
+
+  // Filters
+  const [typeFilter, setTypeFilter] = useState<"all" | TransactionType>("all");
+  const [categoryFilter, setCategoryFilter] = useState("");
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [showFilters, setShowFilters] = useState(false);
+
+  // Modal / Form
+  const [showForm, setShowForm] = useState(false);
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [form, setForm] = useState(makeEmptyForm());
+  const [formError, setFormError] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  const [deleteTarget, setDeleteTarget] = useState<Transaction | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [deletingId, setDeletingId] = useState<number | null>(null);
-
   const [error, setError] = useState("");
-  const [formError, setFormError] = useState("");
+  const [exporting, setExporting] = useState(false);
+  const [importing, setImporting] = useState(false);
 
-  const loadData = useCallback(async () => {
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search.trim());
+      setPage(1);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  const loadTransactions = useCallback(async () => {
     setLoading(true);
     setError("");
 
     try {
-      const [transactionResponse, categoryResponse] = await Promise.all([
-        api.get("/transactions/"),
-        api.get("/categories/"),
+      const params: Record<string, string | number> = {
+        limit: PAGE_SIZE,
+        offset: (page - 1) * PAGE_SIZE,
+      };
+      if (typeFilter !== "all") params.transaction_type = typeFilter;
+      if (categoryFilter) params.category_id = Number(categoryFilter);
+      if (startDate) params.start_date = startDate;
+      if (endDate) params.end_date = endDate;
+      if (debouncedSearch) params.search = debouncedSearch;
+
+      const [txRes, summaryRes] = await Promise.all([
+        api.get<Transaction[]>("/transactions/", { params }),
+        api.get("/analytics/summary"),
       ]);
 
-      setTransactions(
-        [...transactionResponse.data].sort((a, b) =>
-          b.transaction_date.localeCompare(a.transaction_date)
-        )
-      );
-
-      setCategories(categoryResponse.data);
-      return true;
-    } catch (err: any) {
-      console.error("Transactions loading error:", err);
-
-      if (err.response?.status === 401) {
-        localStorage.removeItem("fintrack_token");
-        window.location.href = "/login";
-        return false;
-      }
-
+      setTransactions(txRes.data);
+      const headerTotal = Number(txRes.headers["x-total-count"]);
+      setTotalCount(Number.isFinite(headerTotal) ? headerTotal : txRes.data.length);
+      setAllTimeTotals({
+        income: summaryRes.data.total_income_paise || 0,
+        expenses: summaryRes.data.total_expenses_paise || 0,
+      });
+    } catch (err) {
       setError(
-        getErrorMessage(
-          err,
-          "Unable to load transactions. Please try again."
-        )
+        getErrorMessage(err, "Unable to load transactions. Please try again.")
       );
-
-      return false;
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [page, typeFilter, categoryFilter, startDate, endDate, debouncedSearch]);
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
-
-  const notifyDashboard = () => {
-    window.dispatchEvent(new Event("fintrack:transaction-updated"));
-  };
+    loadTransactions();
+  }, [loadTransactions, dataVersion]);
 
   const availableCategories = categories.filter(
-    (category) => category.category_type === form.transaction_type
+    (c) => c.category_type === form.transaction_type
   );
 
   const openAddForm = () => {
     setEditingId(null);
-    setForm(emptyForm);
+    setForm(makeEmptyForm());
     setFormError("");
-    setError("");
     setShowForm(true);
   };
 
-  const openEditForm = (transaction: Transaction) => {
-    setEditingId(transaction.id);
-
+  const openEditForm = (tx: Transaction) => {
+    setEditingId(tx.id);
     setForm({
-      title: transaction.title,
-      amount: (transaction.amount_paise / 100).toString(),
-      transaction_type: transaction.transaction_type,
-      description: transaction.description || "",
-      transaction_date: transaction.transaction_date.slice(0, 10),
-      category_id: transaction.category_id.toString(),
+      title: tx.title,
+      amount: (tx.amount_paise / 100).toString(),
+      transaction_type: tx.transaction_type,
+      description: tx.description || "",
+      transaction_date: tx.transaction_date.slice(0, 10),
+      category_id: tx.category_id.toString(),
     });
-
     setFormError("");
-    setError("");
     setShowForm(true);
   };
 
@@ -147,18 +156,16 @@ function Transactions() {
     const amount = Number(form.amount);
     const categoryId = Number(form.category_id);
 
-    if (!Number.isFinite(amount) || amount <= 0) {
-      setFormError("Please enter a valid amount greater than zero.");
+    if (form.title.trim().length < 2) {
+      setFormError("Title must be at least 2 characters.");
       return;
     }
-
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setFormError("Enter a valid amount greater than zero.");
+      return;
+    }
     if (!categoryId) {
       setFormError("Please select a category.");
-      return;
-    }
-
-    if (!form.title.trim()) {
-      setFormError("Please enter a transaction title.");
       return;
     }
 
@@ -172,559 +179,667 @@ function Transactions() {
     };
 
     setSaving(true);
-
     try {
       if (editingId !== null) {
         await api.put(`/transactions/${editingId}`, payload);
+        toast.success("Transaction updated.");
       } else {
         await api.post("/transactions/", payload);
+        toast.success("Transaction added.");
       }
-
       setShowForm(false);
-      setForm(emptyForm);
-      setEditingId(null);
-
-      notifyDashboard();
-      await loadData();
-    } catch (err: any) {
-      console.error("Transaction save error:", err);
-
-      setFormError(
-        getErrorMessage(
-          err,
-          "Unable to save transaction. Please check your details."
-        )
-      );
+      invalidateData();
+    } catch (err) {
+      setFormError(getErrorMessage(err, "Unable to save transaction."));
     } finally {
       setSaving(false);
     }
   };
 
-  const handleDelete = async (id: number) => {
-    if (
-      !window.confirm(
-        "Are you sure you want to delete this transaction?"
-      )
-    ) {
-      return;
-    }
-
-    setDeletingId(id);
-    setError("");
-
+  const handleDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
     try {
-      await api.delete(`/transactions/${id}`);
-
-      notifyDashboard();
-      await loadData();
-    } catch (err: any) {
-      console.error("Transaction deletion error:", err);
-
-      setError(
-        getErrorMessage(err, "Unable to delete this transaction.")
-      );
+      await api.delete(`/transactions/${deleteTarget.id}`);
+      toast.success("Transaction deleted.");
+      setDeleteTarget(null);
+      if (transactions.length === 1 && page > 1) {
+        setPage((p) => p - 1);
+      }
+      invalidateData();
+    } catch (err) {
+      toast.error(getErrorMessage(err, "Unable to delete transaction."));
+      setDeleteTarget(null);
     } finally {
-      setDeletingId(null);
+      setDeleting(false);
     }
   };
 
-  const filteredTransactions = transactions.filter((transaction) => {
-    const matchesType =
-      filter === "all" || transaction.transaction_type === filter;
+  const handleExportCSV = async () => {
+    setExporting(true);
+    try {
+      const response = await api.get("/transactions/export/csv", {
+        responseType: "blob",
+      });
+      const blobUrl = URL.createObjectURL(new Blob([response.data]));
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.setAttribute("download", "fintrack_transactions.csv");
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(blobUrl);
+      toast.success("Transactions exported to CSV.");
+    } catch (err) {
+      toast.error(getErrorMessage(err, "CSV export failed."));
+    } finally {
+      setExporting(false);
+    }
+  };
 
-    const searchText = search.trim().toLowerCase();
+  const handleImportCSV = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = "";
 
-    const matchesSearch =
-      transaction.title.toLowerCase().includes(searchText) ||
-      (transaction.description || "").toLowerCase().includes(searchText);
+    const formData = new FormData();
+    formData.append("file", file);
 
-    return matchesType && matchesSearch;
-  });
+    setImporting(true);
+    try {
+      const res = await api.post("/transactions/import/csv", formData, {
+        headers: { "Content-Type": "multipart/form-data" },
+      });
+      toast.success(`Imported ${res.data.imported_count} transaction(s).`);
+      setPage(1);
+      invalidateData();
+    } catch (err) {
+      toast.error(getErrorMessage(err, "CSV import failed."));
+    } finally {
+      setImporting(false);
+    }
+  };
 
-  const formatCurrency = (paise: number) =>
-    (paise / 100).toLocaleString("en-IN", {
-      style: "currency",
-      currency: "INR",
-      maximumFractionDigits: 2,
-    });
+  const clearFilters = () => {
+    setTypeFilter("all");
+    setCategoryFilter("");
+    setStartDate("");
+    setEndDate("");
+    setSearch("");
+    setDebouncedSearch("");
+    setPage(1);
+  };
 
-  const formatDate = (date: string) =>
-    new Date(date.slice(0, 10) + "T00:00:00").toLocaleDateString("en-IN", {
-      day: "numeric",
-      month: "short",
-      year: "numeric",
-    });
+  const hasActiveFilters =
+    typeFilter !== "all" ||
+    !!categoryFilter ||
+    !!startDate ||
+    !!endDate ||
+    !!debouncedSearch;
 
-  const categoryName = (id: number) =>
-    categories.find((category) => category.id === id)?.name || "Unknown";
-
-  const totalIncome = transactions
-    .filter((item) => item.transaction_type === "income")
-    .reduce((sum, item) => sum + item.amount_paise, 0);
-
-  const totalExpenses = transactions
-    .filter((item) => item.transaction_type === "expense")
-    .reduce((sum, item) => sum + item.amount_paise, 0);
+  const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
 
   return (
-    <div className="min-h-screen bg-slate-50 p-4 sm:p-5 md:p-8">
-      <div className="mx-auto max-w-7xl">
+    <div className="space-y-6 animate-fade-in-up">
+      {/* HEADER */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-extrabold tracking-tight text-slate-900">
+            Transactions
+          </h1>
+          <p className="mt-0.5 text-sm text-slate-500">
+            Track, filter, import, and export your income and expenses.
+          </p>
+        </div>
 
-        {/* BACK BUTTON */}
-        <button
-          onClick={() => navigate("/")}
-          className="mb-5 inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-600 shadow-sm transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700"
-        >
-          <ArrowLeft size={17} />
-          Back to Dashboard
-        </button>
-
-        {/* HEADER */}
-        <div className="mb-8 flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h1 className="text-3xl font-bold text-slate-900">
-              Transactions
-            </h1>
-            <p className="mt-2 text-sm text-slate-500">
-              Manage your income and expenses in one place.
-            </p>
-          </div>
-
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".csv"
+            className="hidden"
+            onChange={handleImportCSV}
+          />
           <button
-            onClick={openAddForm}
-            className="flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-3 font-medium text-white hover:bg-blue-700"
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={importing}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
           >
-            <Plus size={19} />
+            <Upload size={15} />
+            {importing ? "Importing..." : "Import CSV"}
+          </button>
+          <button
+            type="button"
+            onClick={handleExportCSV}
+            disabled={exporting}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+          >
+            <Download size={15} />
+            {exporting ? "Exporting..." : "Export CSV"}
+          </button>
+          <button
+            type="button"
+            onClick={openAddForm}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-blue-700"
+          >
+            <Plus size={16} />
             Add Transaction
           </button>
         </div>
+      </div>
 
-        {/* SUMMARY CARDS */}
-        <div className="mb-7 grid gap-5 md:grid-cols-3">
-          <div className="rounded-xl border border-slate-200 bg-white p-5">
-            <p className="text-sm text-slate-500">Total Transactions</p>
-            <h2 className="mt-2 text-2xl font-bold text-slate-900">
-              {loading ? "—" : transactions.length}
-            </h2>
-          </div>
-
-          <div className="rounded-xl border border-slate-200 bg-white p-5">
-            <p className="text-sm text-slate-500">Total Income</p>
-            <h2 className="mt-2 text-2xl font-bold text-emerald-600">
-              {loading ? "—" : formatCurrency(totalIncome)}
-            </h2>
-          </div>
-
-          <div className="rounded-xl border border-slate-200 bg-white p-5">
-            <p className="text-sm text-slate-500">Total Expenses</p>
-            <h2 className="mt-2 text-2xl font-bold text-red-600">
-              {loading ? "—" : formatCurrency(totalExpenses)}
-            </h2>
-          </div>
+      {/* ALL-TIME SUMMARY */}
+      <div className="grid gap-4 sm:grid-cols-3">
+        <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+            Matching Records
+          </p>
+          <p className="tabular-nums mt-3 text-2xl font-extrabold text-slate-900">
+            {loading ? "—" : totalCount}
+          </p>
         </div>
+        <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+            All-Time Income
+          </p>
+          <p className="tabular-nums mt-3 text-2xl font-extrabold text-emerald-600">
+            {formatCurrency(allTimeTotals.income)}
+          </p>
+        </div>
+        <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+            All-Time Expenses
+          </p>
+          <p className="tabular-nums mt-3 text-2xl font-extrabold text-rose-600">
+            {formatCurrency(allTimeTotals.expenses)}
+          </p>
+        </div>
+      </div>
 
-        {/* PAGE ERROR */}
-        {error && (
-          <div
-            role="alert"
-            className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700"
-          >
-            <p>{error}</p>
-            <button
-              onClick={loadData}
-              disabled={loading}
-              className="font-semibold underline disabled:opacity-50"
-            >
-              Retry
-            </button>
-          </div>
-        )}
-
-        {/* ADD / EDIT FORM */}
-        {showForm && (
-          <div className="mb-7 rounded-xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
-            <div className="mb-5 flex items-center justify-between">
-              <h2 className="text-xl font-semibold text-slate-900">
-                {editingId !== null ? "Edit Transaction" : "Add Transaction"}
-              </h2>
-
-              <button
-                onClick={() => setShowForm(false)}
-                className="text-slate-500 hover:text-slate-900"
-                aria-label="Close form"
-              >
-                <X size={21} />
-              </button>
-            </div>
-
-            {formError && (
-              <div
-                role="alert"
-                className="mb-5 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700"
-              >
-                {formError}
-              </div>
-            )}
-
-            <form onSubmit={handleSave} className="grid gap-5 md:grid-cols-2">
-              <div>
-                <label className="mb-2 block text-sm font-medium">
-                  Transaction Type
-                </label>
-                <select
-                  value={form.transaction_type}
-                  onChange={(e) =>
-                    setForm({
-                      ...form,
-                      transaction_type: e.target.value as "income" | "expense",
-                      category_id: "",
-                    })
-                  }
-                  className="w-full rounded-lg border border-slate-300 p-3"
-                >
-                  <option value="expense">Expense</option>
-                  <option value="income">Income</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="mb-2 block text-sm font-medium">
-                  Title
-                </label>
-                <input
-                  required
-                  maxLength={150}
-                  value={form.title}
-                  onChange={(e) =>
-                    setForm({ ...form, title: e.target.value })
-                  }
-                  placeholder="e.g. Grocery shopping"
-                  className="w-full rounded-lg border border-slate-300 p-3"
-                />
-              </div>
-
-              <div>
-                <label className="mb-2 block text-sm font-medium">
-                  Amount (₹)
-                </label>
-                <input
-                  required
-                  type="number"
-                  min="0.01"
-                  step="0.01"
-                  value={form.amount}
-                  onChange={(e) =>
-                    setForm({ ...form, amount: e.target.value })
-                  }
-                  placeholder="Enter amount"
-                  className="w-full rounded-lg border border-slate-300 p-3"
-                />
-              </div>
-
-              <div>
-                <label className="mb-2 block text-sm font-medium">
-                  Category
-                </label>
-                <select
-                  required
-                  value={form.category_id}
-                  onChange={(e) =>
-                    setForm({ ...form, category_id: e.target.value })
-                  }
-                  className="w-full rounded-lg border border-slate-300 p-3"
-                >
-                  <option value="">Select category</option>
-                  {availableCategories.map((category) => (
-                    <option key={category.id} value={category.id}>
-                      {category.name}
-                    </option>
-                  ))}
-                </select>
-
-                {availableCategories.length === 0 && (
-                  <p className="mt-1 text-xs text-amber-600">
-                    No categories available for this transaction type.
-                    Create one before adding a transaction.
-                  </p>
-                )}
-              </div>
-
-              <div>
-                <label className="mb-2 block text-sm font-medium">
-                  Date
-                </label>
-                <input
-                  required
-                  type="date"
-                  value={form.transaction_date}
-                  onChange={(e) =>
-                    setForm({ ...form, transaction_date: e.target.value })
-                  }
-                  className="w-full rounded-lg border border-slate-300 p-3"
-                />
-              </div>
-
-              <div>
-                <label className="mb-2 block text-sm font-medium">
-                  Description
-                </label>
-                <input
-                  maxLength={500}
-                  value={form.description}
-                  onChange={(e) =>
-                    setForm({ ...form, description: e.target.value })
-                  }
-                  placeholder="Optional description"
-                  className="w-full rounded-lg border border-slate-300 p-3"
-                />
-              </div>
-
-              <div className="flex flex-wrap gap-3 md:col-span-2">
-                <button
-                  type="submit"
-                  disabled={saving || availableCategories.length === 0}
-                  className="rounded-lg bg-blue-600 px-6 py-3 font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
-                >
-                  {saving
-                    ? "Saving..."
-                    : editingId !== null
-                      ? "Update Transaction"
-                      : "Save Transaction"}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setShowForm(false)}
-                  disabled={saving}
-                  className="rounded-lg border border-slate-300 px-6 py-3 text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                >
-                  Cancel
-                </button>
-              </div>
-            </form>
-          </div>
-        )}
-
-        {/* SEARCH AND FILTERS */}
-        <div className="mb-5 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white p-4">
-          <div className="relative min-w-56 flex-1">
+      {/* SEARCH & FILTERS */}
+      <div className="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="relative min-w-52 flex-1">
             <Search
-              size={18}
-              className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
+              size={16}
+              className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400"
             />
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search transactions..."
-              className="w-full rounded-lg border border-slate-200 py-2.5 pl-10 pr-3 outline-none focus:border-blue-500"
+              placeholder="Search by title or description..."
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2.5 pl-10 pr-3 text-sm outline-none transition focus:border-blue-500 focus:bg-white"
             />
           </div>
 
-          <div className="flex flex-wrap gap-2">
-            {["all", "income", "expense"].map((type) => (
+          <div className="flex rounded-xl bg-slate-100 p-1">
+            {(["all", "income", "expense"] as const).map((t) => (
               <button
-                key={type}
-                onClick={() => setFilter(type)}
-                className={`rounded-lg px-4 py-2 text-sm font-medium capitalize ${
-                  filter === type
-                    ? "bg-blue-600 text-white"
-                    : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                key={t}
+                type="button"
+                onClick={() => {
+                  setTypeFilter(t);
+                  setPage(1);
+                }}
+                className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold capitalize transition ${
+                  typeFilter === t
+                    ? "bg-white text-blue-600 shadow-xs"
+                    : "text-slate-600 hover:text-slate-900"
                 }`}
               >
-                {type === "all" ? "All" : type}
+                {t}
               </button>
             ))}
-
-            <button
-              onClick={loadData}
-              disabled={loading}
-              className="rounded-lg border border-slate-200 p-2 text-slate-600 hover:bg-slate-50 disabled:opacity-50"
-              title="Refresh transactions"
-              aria-label="Refresh transactions"
-            >
-              <RefreshCw
-                size={18}
-                className={loading ? "animate-spin" : ""}
-              />
-            </button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setShowFilters((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-sm font-medium transition ${
+              showFilters || categoryFilter || startDate || endDate
+                ? "border-blue-200 bg-blue-50 text-blue-700"
+                : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+            }`}
+          >
+            <SlidersHorizontal size={15} />
+            Filters
+          </button>
+
+          <button
+            type="button"
+            onClick={loadTransactions}
+            disabled={loading}
+            className="rounded-xl border border-slate-200 p-2 text-slate-600 transition hover:bg-slate-50 disabled:opacity-50"
+            title="Refresh"
+            aria-label="Refresh transactions"
+          >
+            <RefreshCw size={17} className={loading ? "animate-spin" : ""} />
+          </button>
         </div>
 
-        {/* TRANSACTIONS TABLE */}
-        <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
-          {loading ? (
-            <div className="space-y-4 p-6">
-              {[1, 2, 3, 4, 5].map((item) => (
-                <div
-                  key={item}
-                  className="flex animate-pulse items-center gap-4 border-b border-slate-100 py-4 last:border-0"
-                >
-                  <div className="h-10 w-10 rounded-lg bg-slate-200" />
-                  <div className="flex-1 space-y-2">
-                    <div className="h-3 w-40 rounded bg-slate-200" />
-                    <div className="h-3 w-24 rounded bg-slate-100" />
-                  </div>
-                  <div className="h-4 w-20 rounded bg-slate-200" />
-                </div>
+        {showFilters && (
+          <div className="grid gap-3 border-t border-slate-100 pt-3 sm:grid-cols-4">
+            <select
+              value={categoryFilter}
+              onChange={(e) => {
+                setCategoryFilter(e.target.value);
+                setPage(1);
+              }}
+              className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-blue-500"
+            >
+              <option value="">All categories</option>
+              {categories.map((cat) => (
+                <option key={cat.id} value={cat.id}>
+                  {cat.name} ({cat.category_type})
+                </option>
               ))}
-              <p className="text-center text-sm text-slate-400">
-                Loading transactions...
-              </p>
-            </div>
-          ) : error ? (
-            <div className="px-6 py-12 text-center">
-              <p className="font-semibold text-slate-700">
-                Transactions couldn't be loaded
-              </p>
-              <p className="mt-2 text-sm text-slate-500">
-                Check your connection and try again.
-              </p>
-              <button
-                onClick={loadData}
-                className="mt-5 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700"
+            </select>
+
+            <input
+              type="date"
+              value={startDate}
+              onChange={(e) => {
+                setStartDate(e.target.value);
+                setPage(1);
+              }}
+              aria-label="Start date"
+              className="rounded-xl border border-slate-200 px-3 py-2 text-sm outline-none focus:border-blue-500"
+            />
+
+            <input
+              type="date"
+              value={endDate}
+              onChange={(e) => {
+                setEndDate(e.target.value);
+                setPage(1);
+              }}
+              aria-label="End date"
+              className="rounded-xl border border-slate-200 px-3 py-2 text-sm outline-none focus:border-blue-500"
+            />
+
+            <button
+              type="button"
+              onClick={clearFilters}
+              className="rounded-xl border border-slate-200 px-3 py-2 text-sm font-medium text-slate-600 hover:bg-slate-50"
+            >
+              Clear all filters
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* ERROR */}
+      {error && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700"
+        >
+          <p>{error}</p>
+          <button
+            type="button"
+            onClick={loadTransactions}
+            className="font-semibold underline"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {/* TABLE */}
+      <div className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-xs">
+        {loading ? (
+          <div className="space-y-4 p-6">
+            {[1, 2, 3, 4, 5].map((item) => (
+              <div
+                key={item}
+                className="flex animate-pulse items-center gap-4 border-b border-slate-100 py-3 last:border-0"
               >
-                Try again
-              </button>
-            </div>
-          ) : transactions.length === 0 ? (
-            <div className="px-6 py-14 text-center">
-              <ArrowLeftRight
-                size={40}
-                className="mx-auto text-slate-300"
-              />
-              <p className="mt-4 font-semibold text-slate-800">
-                No transactions yet
-              </p>
-              <p className="mt-2 text-sm text-slate-500">
-                Add your first income or expense to start tracking your money.
-              </p>
+                <div className="h-9 w-9 rounded-xl bg-slate-200" />
+                <div className="flex-1 space-y-2">
+                  <div className="h-3.5 w-44 rounded bg-slate-200" />
+                  <div className="h-3 w-28 rounded bg-slate-100" />
+                </div>
+                <div className="h-4 w-20 rounded bg-slate-200" />
+              </div>
+            ))}
+          </div>
+        ) : transactions.length === 0 ? (
+          <div className="px-6 py-16 text-center">
+            <ArrowLeftRight size={38} className="mx-auto text-slate-300" />
+            <p className="mt-4 font-bold text-slate-800">
+              {hasActiveFilters
+                ? "No matching transactions"
+                : "No transactions yet"}
+            </p>
+            <p className="mt-1 text-sm text-slate-500">
+              {hasActiveFilters
+                ? "Try adjusting your search or filter criteria."
+                : "Add your first income or expense, or import a CSV."}
+            </p>
+            {hasActiveFilters ? (
               <button
-                onClick={openAddForm}
-                className="mt-5 inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700"
-              >
-                <Plus size={17} />
-                Add your first transaction
-              </button>
-            </div>
-          ) : filteredTransactions.length === 0 ? (
-            <div className="px-6 py-14 text-center">
-              <Search size={38} className="mx-auto text-slate-300" />
-              <p className="mt-4 font-semibold text-slate-800">
-                No matching transactions
-              </p>
-              <p className="mt-2 text-sm text-slate-500">
-                Try changing your search term or transaction filter.
-              </p>
-              <button
-                onClick={() => {
-                  setSearch("");
-                  setFilter("all");
-                }}
+                type="button"
+                onClick={clearFilters}
                 className="mt-4 text-sm font-semibold text-blue-600 hover:text-blue-700"
               >
-                Clear search and filters
+                Clear filters
               </button>
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[750px] text-left">
-                <thead className="bg-slate-50 text-xs uppercase text-slate-500">
-                  <tr>
-                    <th className="px-6 py-4">Transaction</th>
-                    <th className="px-6 py-4">Category</th>
-                    <th className="px-6 py-4">Date</th>
-                    <th className="px-6 py-4">Type</th>
-                    <th className="px-6 py-4 text-right">Amount</th>
-                    <th className="px-6 py-4 text-center">Actions</th>
-                  </tr>
-                </thead>
+            ) : (
+              <button
+                type="button"
+                onClick={openAddForm}
+                className="mt-5 inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700"
+              >
+                <Plus size={16} />
+                Add Transaction
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[720px] text-left">
+              <thead className="border-b border-slate-100 bg-slate-50/80 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                <tr>
+                  <th className="px-6 py-3.5">Transaction</th>
+                  <th className="px-6 py-3.5">Category</th>
+                  <th className="px-6 py-3.5">Date</th>
+                  <th className="px-6 py-3.5">Type</th>
+                  <th className="px-6 py-3.5 text-right">Amount</th>
+                  <th className="px-6 py-3.5 text-center">Actions</th>
+                </tr>
+              </thead>
 
-                <tbody className="divide-y divide-slate-100">
-                  {filteredTransactions.map((transaction) => (
-                    <tr key={transaction.id} className="hover:bg-slate-50">
+              <tbody className="divide-y divide-slate-100">
+                {transactions.map((tx) => {
+                  const isIncome = tx.transaction_type === "income";
+                  return (
+                    <tr
+                      key={tx.id}
+                      className="transition hover:bg-slate-50/80"
+                    >
                       <td className="px-6 py-4">
-                        <div className="font-medium text-slate-900">
-                          {transaction.title}
+                        <div className="font-semibold text-slate-900">
+                          {tx.title}
                         </div>
-                        {transaction.description && (
-                          <div className="mt-1 text-xs text-slate-500">
-                            {transaction.description}
+                        {tx.description && (
+                          <div className="mt-0.5 max-w-xs truncate text-xs text-slate-500">
+                            {tx.description}
                           </div>
                         )}
                       </td>
-
                       <td className="px-6 py-4 text-sm text-slate-600">
-                        {categoryName(transaction.category_id)}
+                        <span className="rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700">
+                          {tx.category?.name || getCategoryName(tx.category_id)}
+                        </span>
                       </td>
-
                       <td className="px-6 py-4 text-sm text-slate-600">
-                        {formatDate(transaction.transaction_date)}
+                        {formatDate(tx.transaction_date)}
                       </td>
-
                       <td className="px-6 py-4">
-                        {transaction.transaction_type === "income" ? (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-3 py-1 text-xs font-medium text-emerald-700">
-                            <ArrowDownLeft size={14} />
+                        {isIncome ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700">
+                            <ArrowDownLeft size={13} />
                             Income
                           </span>
                         ) : (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-red-50 px-3 py-1 text-xs font-medium text-red-700">
-                            <ArrowUpRight size={14} />
+                          <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700">
+                            <ArrowUpRight size={13} />
                             Expense
                           </span>
                         )}
                       </td>
-
                       <td
-                        className={`px-6 py-4 text-right font-semibold ${
-                          transaction.transaction_type === "income"
-                            ? "text-emerald-600"
-                            : "text-red-600"
+                        className={`tabular-nums px-6 py-4 text-right text-sm font-bold ${
+                          isIncome ? "text-emerald-600" : "text-rose-600"
                         }`}
                       >
-                        {transaction.transaction_type === "income" ? "+" : "-"}
-                        {formatCurrency(transaction.amount_paise)}
+                        {isIncome ? "+" : "-"}
+                        {formatCurrency(tx.amount_paise)}
                       </td>
-
                       <td className="px-6 py-4">
-                        <div className="flex justify-center gap-3">
+                        <div className="flex justify-center gap-1.5">
                           <button
-                            onClick={() => openEditForm(transaction)}
-                            disabled={deletingId !== null}
-                            className="text-slate-500 hover:text-blue-600 disabled:opacity-40"
+                            type="button"
+                            onClick={() => openEditForm(tx)}
+                            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-blue-600"
                             title="Edit transaction"
+                            aria-label={`Edit ${tx.title}`}
                           >
-                            <Pencil size={17} />
+                            <Pencil size={16} />
                           </button>
-
                           <button
-                            onClick={() => handleDelete(transaction.id)}
-                            disabled={deletingId !== null}
-                            className="text-slate-500 hover:text-red-600 disabled:opacity-40"
+                            type="button"
+                            onClick={() => setDeleteTarget(tx)}
+                            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600"
                             title="Delete transaction"
+                            aria-label={`Delete ${tx.title}`}
                           >
-                            {deletingId === transaction.id ? (
-                              <RefreshCw size={17} className="animate-spin" />
-                            ) : (
-                              <Trash2 size={17} />
-                            )}
+                            <Trash2 size={16} />
                           </button>
                         </div>
                       </td>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {/* PAGINATION */}
+        {totalCount > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 px-6 py-3.5 text-sm text-slate-500">
+            <span className="tabular-nums">
+              Showing {(page - 1) * PAGE_SIZE + 1}–
+              {Math.min(page * PAGE_SIZE, totalCount)} of {totalCount}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={page <= 1}
+                onClick={() => setPage((p) => p - 1)}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+              >
+                <ChevronLeft size={14} />
+                Prev
+              </button>
+              <span className="tabular-nums text-xs font-medium text-slate-600">
+                Page {page} of {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={page >= totalPages}
+                onClick={() => setPage((p) => p + 1)}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+              >
+                Next
+                <ChevronRight size={14} />
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* ADD / EDIT MODAL */}
+      <Modal
+        open={showForm}
+        onClose={() => setShowForm(false)}
+        title={editingId !== null ? "Edit Transaction" : "Add Transaction"}
+        subtitle="Enter the transaction details below."
+      >
+        <form onSubmit={handleSave} className="space-y-4">
+          <div className="grid grid-cols-2 gap-2.5 rounded-xl bg-slate-100 p-1">
+            {(["expense", "income"] as const).map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() =>
+                  setForm({ ...form, transaction_type: t, category_id: "" })
+                }
+                className={`rounded-lg py-2.5 text-sm font-semibold capitalize transition ${
+                  form.transaction_type === t
+                    ? t === "income"
+                      ? "bg-white text-emerald-600 shadow-sm"
+                      : "bg-white text-rose-600 shadow-sm"
+                    : "text-slate-500 hover:text-slate-800"
+                }`}
+              >
+                {t}
+              </button>
+            ))}
+          </div>
+
+          <div>
+            <label
+              htmlFor="tx-title"
+              className="mb-1.5 block text-sm font-medium text-slate-700"
+            >
+              Title
+            </label>
+            <input
+              id="tx-title"
+              required
+              maxLength={150}
+              value={form.title}
+              onChange={(e) => setForm({ ...form, title: e.target.value })}
+              placeholder="e.g. Monthly Rent"
+              className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+            />
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor="tx-amount"
+                className="mb-1.5 block text-sm font-medium text-slate-700"
+              >
+                Amount (₹)
+              </label>
+              <input
+                id="tx-amount"
+                required
+                type="number"
+                min="0.01"
+                step="0.01"
+                value={form.amount}
+                onChange={(e) => setForm({ ...form, amount: e.target.value })}
+                placeholder="0.00"
+                className="tabular-nums w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="tx-date"
+                className="mb-1.5 block text-sm font-medium text-slate-700"
+              >
+                Date
+              </label>
+              <input
+                id="tx-date"
+                required
+                type="date"
+                value={form.transaction_date}
+                onChange={(e) =>
+                  setForm({ ...form, transaction_date: e.target.value })
+                }
+                className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label
+              htmlFor="tx-cat"
+              className="mb-1.5 block text-sm font-medium text-slate-700"
+            >
+              Category
+            </label>
+            <select
+              id="tx-cat"
+              required
+              value={form.category_id}
+              onChange={(e) =>
+                setForm({ ...form, category_id: e.target.value })
+              }
+              className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+            >
+              <option value="">Select category</option>
+              {availableCategories.map((cat) => (
+                <option key={cat.id} value={cat.id}>
+                  {cat.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label
+              htmlFor="tx-desc"
+              className="mb-1.5 block text-sm font-medium text-slate-700"
+            >
+              Description <span className="text-slate-400">(optional)</span>
+            </label>
+            <textarea
+              id="tx-desc"
+              rows={2}
+              maxLength={500}
+              value={form.description}
+              onChange={(e) =>
+                setForm({ ...form, description: e.target.value })
+              }
+              placeholder="Add a note..."
+              className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+            />
+          </div>
+
+          {formError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-700"
+            >
+              {formError}
             </div>
           )}
-        </div>
 
-        <p className="mt-4 text-sm text-slate-500">
-          Showing {filteredTransactions.length} of {transactions.length} transactions
-        </p>
-      </div>
+          <div className="flex justify-end gap-2.5 pt-2">
+            <button
+              type="button"
+              onClick={() => setShowForm(false)}
+              className="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={saving || availableCategories.length === 0}
+              className="rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+            >
+              {saving
+                ? "Saving..."
+                : editingId !== null
+                  ? "Update"
+                  : "Save Transaction"}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      <ConfirmModal
+        open={!!deleteTarget}
+        title="Delete transaction?"
+        message={
+          deleteTarget
+            ? `Permanently delete "${deleteTarget.title}" (${formatCurrency(deleteTarget.amount_paise)})?`
+            : ""
+        }
+        confirmLabel="Delete"
+        destructive
+        loading={deleting}
+        onConfirm={handleDelete}
+        onCancel={() => setDeleteTarget(null)}
+      />
     </div>
   );
 }
-
-export default Transactions;
